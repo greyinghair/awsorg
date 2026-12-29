@@ -57,15 +57,32 @@ class ReleaseTests(unittest.TestCase):
         second = self.commit("second")
         self.assertEqual(M["ensure_tag"](second, day), "v2027.01.05.10")
 
+    def test_historical_target_never_receives_a_new_tag(self):
+        first = self.commit("untagged historical target")
+        second = self.commit("newer release")
+        self.git("tag", "v0.0.53")
+        self.git("push", "origin", "refs/tags/v0.0.53")
+        self.assertIsNone(M["ensure_tag"](first, next_day))
+        self.assertEqual(M["remote_tags"](), {"v0.0.53": second})
+        self.assertEqual(M["ensure_tag"](second, day), "v2027.01.05")
+        self.assertIsNone(M["ensure_tag"](first, next_day))
+        third = self.commit("current release")
+        self.assertEqual(M["ensure_tag"](third, next_day), "v2027.01.06")
+        # Existing calendar tags are reused, even if there is a newer tag.
+        self.assertEqual(M["ensure_tag"](second, next_day), "v2027.01.05")
+
     def test_invalid_calendar_tags_not_reused(self):
         self.assertEqual(M["choose_tag"]({"v2027.02.30": "A", "v0.0.53": "A"},
                                          "A", day), ("v2027.01.05", False))
 
     def test_collision_retry_and_release_idempotence(self):
         globals_ = M["ensure_tag"].__globals__
-        with mock.patch.dict(globals_, {"remote_tags": mock.Mock(side_effect=[
-            {}, {"v2027.01.05": "other"}, {"v2027.01.05": "other"}
-        ])}), mock.patch.object(subprocess, "run", side_effect=[
+        with mock.patch.dict(globals_, {
+            "descendant_tag_exists": mock.Mock(return_value=False),
+            "remote_tags": mock.Mock(side_effect=[
+                {}, {"v2027.01.05": "other"}, {"v2027.01.05": "other"}
+            ])
+        }), mock.patch.object(subprocess, "run", side_effect=[
             subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0)
         ]) as push:
             self.assertEqual(M["ensure_tag"]("target", day), "v2027.01.05.2")
@@ -82,10 +99,24 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn("--latest=false", command.call_args.args[0])
         with mock.patch.dict(globals_, {
                 "release_exists": mock.Mock(return_value=False),
-                "remote_tags": mock.Mock(return_value={"v2027.01.05": "target"})
+                "remote_tags": mock.Mock(return_value={"v2027.01.05": "target"}),
+                "descendant_tag_exists": mock.Mock(return_value=False)
         }), mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as command:
             M["ensure_release"]("v2027.01.05")
             self.assertIn("--latest", command.call_args.args[0])
+
+
+    def test_descendant_prevents_latest_after_tag_allocation(self):
+        globals_ = M["ensure_tag"].__globals__
+        with mock.patch.dict(globals_, {
+                "release_exists": mock.Mock(return_value=False),
+                "remote_tags": mock.Mock(return_value={
+                    "v2027.01.05": "old", "v0.0.53": "descendant"
+                }),
+                "descendant_tag_exists": mock.Mock(return_value=True)
+        }), mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as command:
+            M["ensure_release"]("v2027.01.05")
+            self.assertIn("--latest=false", command.call_args.args[0])
 
 
 if __name__ == "__main__":
