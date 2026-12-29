@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Validate the actual release script against an isolated Git remote."""
+import datetime as dt
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+M = runpy.run_path(str(Path(__file__).with_name("calver_release")))
+day = dt.date(2027, 1, 5)
+next_day = dt.date(2027, 1, 6)
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.work = root / "work"
+        subprocess.run(["git", "init", "-q", "--bare", str(root / "remote.git")], check=True)
+        subprocess.run(["git", "init", "-q", str(self.work)], check=True)
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(self.work)
+        self.git("config", "user.name", "Calendar Release Test")
+        self.git("config", "user.email", "calver-test@example.invalid")
+        self.git("remote", "add", "origin", str(root / "remote.git"))
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], text=True).strip()
+
+    def commit(self, message):
+        self.git("commit", "--allow-empty", "-qm", message)
+        return self.git("rev-parse", "HEAD")
+
+    def test_real_tags_and_rerun(self):
+        first = self.commit("first")
+        self.git("tag", "v0.0.53")
+        self.git("push", "origin", "refs/tags/v0.0.53")
+        self.assertEqual(M["ensure_tag"](first, day), "v2027.01.05")
+        self.assertEqual(M["ensure_tag"](first, next_day), "v2027.01.05")
+        second = self.commit("second")
+        self.assertEqual(M["ensure_tag"](second, day), "v2027.01.05.2")
+        third = self.commit("third")
+        self.assertEqual(M["ensure_tag"](third, next_day), "v2027.01.06")
+        self.assertEqual(M["remote_tags"]()["v0.0.53"], first)
+        self.assertEqual(len(M["remote_tags"]()), 4)
+
+    def test_annotated_tag_and_existing_sequence(self):
+        first = self.commit("first")
+        self.git("tag", "-a", "v2027.01.05.9", "-m", "existing")
+        self.git("push", "origin", "refs/tags/v2027.01.05.9")
+        self.assertEqual(M["ensure_tag"](first, day), "v2027.01.05.9")
+        second = self.commit("second")
+        self.assertEqual(M["ensure_tag"](second, day), "v2027.01.05.10")
+
+    def test_invalid_calendar_tags_not_reused(self):
+        self.assertEqual(M["choose_tag"]({"v2027.02.30": "A", "v0.0.53": "A"},
+                                         "A", day), ("v2027.01.05", False))
+
+    def test_collision_retry_and_release_idempotence(self):
+        globals_ = M["ensure_tag"].__globals__
+        with mock.patch.dict(globals_, {"remote_tags": mock.Mock(side_effect=[
+            {}, {"v2027.01.05": "other"}, {"v2027.01.05": "other"}
+        ])}), mock.patch.object(subprocess, "run", side_effect=[
+            subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0)
+        ]) as push:
+            self.assertEqual(M["ensure_tag"]("target", day), "v2027.01.05.2")
+            self.assertEqual(push.call_count, 2)
+        with mock.patch.dict(globals_, {"release_exists": mock.Mock(return_value=True)}), \
+                mock.patch.object(subprocess, "run") as command:
+            M["ensure_release"]("v2027.01.05")
+            command.assert_not_called()
+        with mock.patch.dict(globals_, {
+                "release_exists": mock.Mock(side_effect=[False, True]),
+                "remote_tags": mock.Mock(return_value={"v2027.01.05": "target", "v2027.01.05.2": "new"})
+        }), mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as command:
+            M["ensure_release"]("v2027.01.05")
+            self.assertIn("--latest=false", command.call_args.args[0])
+        with mock.patch.dict(globals_, {
+                "release_exists": mock.Mock(return_value=False),
+                "remote_tags": mock.Mock(return_value={"v2027.01.05": "target"})
+        }), mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as command:
+            M["ensure_release"]("v2027.01.05")
+            self.assertIn("--latest", command.call_args.args[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
