@@ -47,14 +47,43 @@ def choose_tag(tags, target, day):
     return (date if seq == 1 else f"{date}.{seq}"), False
 
 
+def descendant_tag_exists(tags, target):
+    if git("rev-parse", "--is-shallow-repository") != "false":
+        raise RuntimeError("Release ancestry requires a complete Git checkout")
+    # Include existing historical tag formats. A tag pointing to a strict
+    # descendant means an untagged old run is not a new release. Tags can be
+    # added externally after checkout, so fetch a missing object rather than
+    # guessing ancestry from an incomplete graph.
+    for sha in set(tags.values()) - {target}:
+        try:
+            kind = git("cat-file", "-t", sha)
+        except subprocess.CalledProcessError:
+            subprocess.run(["git", "fetch", "--no-tags", "origin", sha], check=True)
+            kind = git("cat-file", "-t", sha)
+        if kind != "commit":
+            continue
+        result = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", target, sha], check=False
+        )
+        if result.returncode == 0:
+            return True
+        if result.returncode != 1:
+            raise RuntimeError("Unable to verify release target ancestry")
+    return False
+
+
 def ensure_tag(target, day):
     # Concurrency in the workflow serialises runs. No force-push or tag deletion.
     # Re-read after collisions with external pushers; never allocate another tag
     # when the same commit already has a calendar tag.
     for _ in range(8):
-        name, exists = choose_tag(remote_tags(), target, day)
+        tags = remote_tags()
+        name, exists = choose_tag(tags, target, day)
         if exists:
             return name
+        if descendant_tag_exists(tags, target):
+            print("Historical target already has a tagged descendant; no new release.")
+            return None
         result = subprocess.run(
             ["git", "push", "origin", f"{target}:refs/tags/{name}"], check=False
         )
@@ -78,8 +107,16 @@ def ensure_release(tag):
         key = calendar_key(tag)
         if key is None:
             raise RuntimeError("Refusing to publish an invalid calendar tag")
-        keys = [calendar_key(name) for name in remote_tags() if calendar_key(name)]
-        latest = "--latest" if key == max(keys, default=key) else "--latest=false"
+        tags = remote_tags()
+        target = tags.get(tag)
+        if not target:
+            raise RuntimeError("Refusing to release a missing remote tag")
+        keys = [calendar_key(name) for name in tags if calendar_key(name)]
+        promote = (
+            key == max(keys, default=key)
+            and not descendant_tag_exists(tags, target)
+        )
+        latest = "--latest" if promote else "--latest=false"
         result = subprocess.run(
             ["gh", "release", "create", tag, "--verify-tag",
              "--title", f"Release {tag}", "--generate-notes", latest], check=False
@@ -95,8 +132,9 @@ def main():
     if target != expected:
         raise RuntimeError("Checked out revision differs from the trusted release SHA")
     name = ensure_tag(target, dt.datetime.now(dt.timezone.utc).date())
-    ensure_release(name)
-    print(f"Release ready: {name} ({target})")
+    if name is not None:
+        ensure_release(name)
+        print(f"Release ready: {name} ({target})")
 
 
 if __name__ == "__main__":
